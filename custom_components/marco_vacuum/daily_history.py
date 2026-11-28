@@ -387,87 +387,30 @@ async def async_refresh_daily_history(
             record["last_error"] = "Pomieszczenie zablokowane"
             record["last_attempt"] = now_text
 
-        # Do not mark all selected rooms as in progress. Rooms not yet reached
-        # retain their previous daily result until current_segment moves to them.
-        current_segment = attrs.get("current_segment")
-        try:
-            current_segment = int(current_segment) if current_segment is not None else None
-        except (TypeError, ValueError):
-            current_segment = None
-
-        if current_segment in active_room_ids and current_segment not in blocked_active_ids:
-            base = room_lookup.get((active_map_id, current_segment))
-            if base is not None:
-                key = (active_map_id, current_segment)
-                record = summary.setdefault(key, {
-                    **base,
-                    "successful_cleanings": 0,
-                    "last_status": None,
-                    "last_attempt": None,
-                    "last_error": None,
-                })
-                record["last_status"] = "in_progress"
-                record["last_error"] = None
-                record["last_attempt"] = now_text
-
-    # Temporary diagnostics for CleanGenius multi-stage task matching.
-    # This is intentionally a WARNING so it is visible in the standard HA log.
-    if active_task or str(attrs.get("cleangenius_mode", "")).lower() in (
-        "mop_after_vacuum", "mop after vacuum"
-    ):
-        device_current_map = getattr(device, "current_map", None)
-        status_current_map = getattr(getattr(device, "status", None), "current_map", None)
-        task_diagnostics = [
-            {
-                "key": task_key,
-                "selected": sorted(task["selected_ids"]),
-                "blocked": sorted(task["blocked_ids"]),
-                "completed": task["completed"],
-                "last_timestamp": task["last_timestamp_text"],
-                "skipped_as_active": bool(active_task and task_key == active_task_key),
-                "counted_as_success_for_rooms": sorted(
-                    task["selected_ids"] - task["blocked_ids"]
-                    if task["completed"]
-                    and not (active_task and task_key == active_task_key)
-                    else set()
-                ),
-            }
-            for task_key, task in tasks.items()
-        ]
-        _LOGGER.warning(
-            "MARCO_DAILY_HISTORY_DIAG entity=%s state=%s active=%s map_id=%r "
-            "active_segments=%r current_segment=%r started=%r running=%r paused=%r "
-            "cleaning_mode=%r cleangenius_mode=%r task_status=%r "
-            "device_current_map.multiple_cleaning_time=%r "
-            "status_current_map.multiple_cleaning_time=%r "
-            "active_multiple_cleaning_time=%r active_task_key=%r groups=%s summary=%s",
-            entity_id,
-            getattr(vacuum_state, "state", None),
-            active_task,
-            active_map_id,
-            attrs.get("active_segments"),
-            attrs.get("current_segment"),
-            attrs.get("started"),
-            attrs.get("running"),
-            attrs.get("paused"),
-            attrs.get("cleaning_mode"),
-            attrs.get("cleangenius_mode"),
-            attrs.get("task_status"),
-            getattr(device_current_map, "multiple_cleaning_time", None),
-            getattr(status_current_map, "multiple_cleaning_time", None),
-            getattr(current_map, "multiple_cleaning_time", None) if active_task else None,
-            active_task_key,
-            task_diagnostics,
-            [
-                {
-                    "room_id": record["room_id"],
-                    "room": record["name"],
-                    "successes": record["successful_cleanings"],
-                    "last_status": record["last_status"],
-                }
-                for record in summary.values()
-            ],
+        # Every non-blocked room in the active mop-after-vacuum task is
+        # still pending as a logical cleaning, even if its vacuuming stage
+        # has already finished. Keep all of them visible as in progress;
+        # this does not increment successful_cleanings.
+        pending_active_ids = (
+            active_task_data["selected_ids"] - blocked_active_ids
+            if active_task_data
+            else active_room_ids - blocked_active_ids
         )
+        for room_id in pending_active_ids:
+            base = room_lookup.get((active_map_id, room_id))
+            if base is None:
+                continue
+            key = (active_map_id, room_id)
+            record = summary.setdefault(key, {
+                **base,
+                "successful_cleanings": 0,
+                "last_status": None,
+                "last_attempt": None,
+                "last_error": None,
+            })
+            record["last_status"] = "in_progress"
+            record["last_error"] = None
+            record["last_attempt"] = now_text
 
     # Keep map and room order consistent with the currently configured map catalog.
     result = []
