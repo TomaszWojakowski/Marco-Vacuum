@@ -272,6 +272,12 @@ async def async_refresh_daily_history(
         for task_key, task in tasks.items():
             if task["map_id"] != active_map_id:
                 continue
+            # A timestamp match alone is not enough: another room group on the
+            # same map may have been cleaned shortly before the active task.
+            # Match the logical CleanGenius group to the rooms selected now.
+            task_room_ids = task["selected_ids"] | task["blocked_ids"]
+            if not task_room_ids.intersection(active_room_ids):
+                continue
             try:
                 group_timestamp = float(task_key[1])
             except (TypeError, ValueError):
