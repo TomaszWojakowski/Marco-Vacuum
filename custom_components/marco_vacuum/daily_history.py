@@ -360,6 +360,64 @@ async def async_refresh_daily_history(
                 record["last_error"] = None
                 record["last_attempt"] = now_text
 
+    # Temporary diagnostics for CleanGenius multi-stage task matching.
+    # This is intentionally a WARNING so it is visible in the standard HA log.
+    if active_task or str(attrs.get("cleangenius_mode", "")).lower() in (
+        "mop_after_vacuum", "mop after vacuum"
+    ):
+        device_current_map = getattr(device, "current_map", None)
+        status_current_map = getattr(getattr(device, "status", None), "current_map", None)
+        task_diagnostics = [
+            {
+                "key": task_key,
+                "selected": sorted(task["selected_ids"]),
+                "blocked": sorted(task["blocked_ids"]),
+                "completed": task["completed"],
+                "last_timestamp": task["last_timestamp_text"],
+                "skipped_as_active": bool(active_task and task_key == active_task_key),
+                "counted_as_success": bool(
+                    task["completed"]
+                    and not task["blocked_ids"]
+                    and not (active_task and task_key == active_task_key)
+                ),
+            }
+            for task_key, task in tasks.items()
+        ]
+        _LOGGER.warning(
+            "MARCO_DAILY_HISTORY_DIAG entity=%s state=%s active=%s map_id=%r "
+            "active_segments=%r current_segment=%r started=%r running=%r paused=%r "
+            "cleaning_mode=%r cleangenius_mode=%r task_status=%r "
+            "device_current_map.multiple_cleaning_time=%r "
+            "status_current_map.multiple_cleaning_time=%r "
+            "active_multiple_cleaning_time=%r active_task_key=%r groups=%s summary=%s",
+            entity_id,
+            getattr(vacuum_state, "state", None),
+            active_task,
+            active_map_id,
+            attrs.get("active_segments"),
+            attrs.get("current_segment"),
+            attrs.get("started"),
+            attrs.get("running"),
+            attrs.get("paused"),
+            attrs.get("cleaning_mode"),
+            attrs.get("cleangenius_mode"),
+            attrs.get("task_status"),
+            getattr(device_current_map, "multiple_cleaning_time", None),
+            getattr(status_current_map, "multiple_cleaning_time", None),
+            getattr(current_map, "multiple_cleaning_time", None) if active_task else None,
+            active_task_key,
+            task_diagnostics,
+            [
+                {
+                    "room_id": record["room_id"],
+                    "room": record["name"],
+                    "successes": record["successful_cleanings"],
+                    "last_status": record["last_status"],
+                }
+                for record in summary.values()
+            ],
+        )
+
     # Keep map and room order consistent with the currently configured map catalog.
     result = []
     for map_item in catalog:
