@@ -266,7 +266,7 @@ async def async_refresh_daily_history(
         # in-progress mop-after-vacuum task with its first history stage.
         # current_map is a property of the upstream device itself,
         # not of device.status. Reading status.current_map always returned None.
-        current_map = getattr(device, "current_map", None)
+        current_map = getattr(getattr(device, "status", None), "current_map", None)
         active_multiple_cleaning_time = getattr(
             current_map, "multiple_cleaning_time", None
         )
