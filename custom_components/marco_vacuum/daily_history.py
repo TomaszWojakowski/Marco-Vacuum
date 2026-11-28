@@ -235,10 +235,59 @@ async def async_refresh_daily_history(
                 task["last_timestamp"] = timestamp
                 task["last_timestamp_text"] = timestamp_text
 
-    # Resolve each logical cleaning once, after merging all its history rows.
-    # A blocked room fails the whole logical attempt; otherwise a selected room
-    # succeeds only when the task itself is reported completed.
-    for task in tasks.values():
+    # Detect a currently active task. Dreame can report the first stage
+    # (vacuuming) as completed while the second stage (mopping) is still running.
+    # In that case the logical task must remain in progress and must not add a
+    # successful cleaning yet.
+    attrs = vacuum_state.attributes if vacuum_state is not None else {}
+    active_task = bool(
+        attrs.get("started")
+        or attrs.get("running")
+        or attrs.get("segment_cleaning")
+        or attrs.get("zone_cleaning")
+        or attrs.get("spot_cleaning")
+        or attrs.get("cruising")
+        or str(getattr(vacuum_state, "state", "")).lower()
+        in ("cleaning", "room_cleaning", "paused")
+    )
+    active_map_id = attrs.get("selected_map_id")
+    try:
+        active_map_id = int(active_map_id) if active_map_id is not None else None
+    except (TypeError, ValueError):
+        active_map_id = None
+    active_room_ids = _int_ids(attrs.get("active_segments"))
+    active_task_key = None
+    active_task = active_task and active_map_id in map_lookup and bool(active_room_ids)
+
+    if active_task:
+        # multiple_cleaning_time is Dreame's grouping key for the stages of one
+        # logical cleaning. task_status is the current device status timestamp;
+        # use it to identify the matching recent history group when available.
+        task_status = attrs.get("task_status")
+        try:
+            task_status = float(task_status) if task_status is not None else None
+        except (TypeError, ValueError):
+            task_status = None
+        candidates = []
+        for task_key, task in tasks.items():
+            if task["map_id"] != active_map_id:
+                continue
+            try:
+                group_timestamp = float(task_key[1])
+            except (TypeError, ValueError):
+                continue
+            if task_status is not None:
+                age = task_status - group_timestamp
+                if 0 <= age <= 3600:
+                    candidates.append((age, task_key))
+        if candidates:
+            active_task_key = min(candidates, key=lambda item: item[0])[1]
+
+    # Resolve completed logical cleanings, but leave the currently active group
+    # pending until every stage has finished.
+    for task_key, task in tasks.items():
+        if active_task and task_key == active_task_key:
+            continue
         map_id = task["map_id"]
         attempted_ids = task["selected_ids"] | task["blocked_ids"]
         timestamp_text = task["last_timestamp_text"]
@@ -265,6 +314,33 @@ async def async_refresh_daily_history(
                 record["last_status"] = "unknown"
                 record["last_error"] = None
             record["last_attempt"] = timestamp_text
+
+    # Active segments are selected/assigned rooms, not proof of completion.
+    # Show them as in progress; rooms already reported blocked remain errors.
+    if active_task:
+        active_task_data = tasks.get(active_task_key) if active_task_key else None
+        blocked_active_ids = (
+            active_task_data["blocked_ids"] if active_task_data else set()
+        )
+        for room_id in active_room_ids:
+            base = room_lookup.get((active_map_id, room_id))
+            if base is None:
+                continue
+            key = (active_map_id, room_id)
+            record = summary.setdefault(key, {
+                **base,
+                "successful_cleanings": 0,
+                "last_status": None,
+                "last_attempt": None,
+                "last_error": None,
+            })
+            if room_id in blocked_active_ids:
+                record["last_status"] = "error"
+                record["last_error"] = "Pomieszczenie zablokowane"
+            else:
+                record["last_status"] = "in_progress"
+                record["last_error"] = None
+            record["last_attempt"] = dt_util.as_local(dt_util.now()).isoformat(timespec="minutes")
 
     # Keep map and room order consistent with the currently configured map catalog.
     result = []
