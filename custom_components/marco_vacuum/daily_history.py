@@ -264,8 +264,9 @@ async def async_refresh_daily_history(
         # as multiple_cleaning_time. It is the same grouping key exposed by
         # each CleaningHistory row and is the only safe way to associate an
         # in-progress mop-after-vacuum task with its first history stage.
-        status = getattr(device, "status", None)
-        current_map = getattr(status, "current_map", None)
+        # current_map is a property of the upstream device itself,
+        # not of device.status. Reading status.current_map always returned None.
+        current_map = getattr(device, "current_map", None)
         active_multiple_cleaning_time = getattr(
             current_map, "multiple_cleaning_time", None
         )
