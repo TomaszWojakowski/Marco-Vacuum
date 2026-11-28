@@ -237,8 +237,8 @@ async def async_refresh_daily_history(
 
     # Detect a currently active task. Dreame can report the first stage
     # (vacuuming) as completed while the second stage (mopping) is still running.
-    # In that case the logical task must remain in progress and must not add a
-    # successful cleaning yet.
+    # The live map's multiple_cleaning_time is used below to identify that
+    # exact logical task; timestamps and room overlap are not reliable IDs.
     attrs = vacuum_state.attributes if vacuum_state is not None else {}
     active_task = bool(
         attrs.get("started")
@@ -260,34 +260,22 @@ async def async_refresh_daily_history(
     active_task = active_task and active_map_id in map_lookup and bool(active_room_ids)
 
     if active_task:
-        # multiple_cleaning_time is Dreame's grouping key for the stages of one
-        # logical cleaning. task_status is the current device status timestamp;
-        # use it to identify the matching recent history group when available.
-        task_status = attrs.get("task_status")
-        try:
-            task_status = float(task_status) if task_status is not None else None
-        except (TypeError, ValueError):
-            task_status = None
-        candidates = []
-        for task_key, task in tasks.items():
-            if task["map_id"] != active_map_id:
-                continue
-            # A timestamp match alone is not enough: another room group on the
-            # same map may have been cleaned shortly before the active task.
-            # Match the logical CleanGenius group to the rooms selected now.
-            task_room_ids = task["selected_ids"] | task["blocked_ids"]
-            if not task_room_ids.intersection(active_room_ids):
-                continue
-            try:
-                group_timestamp = float(task_key[1])
-            except (TypeError, ValueError):
-                continue
-            if task_status is not None:
-                age = task_status - group_timestamp
-                if 0 <= age <= 3600:
-                    candidates.append((age, task_key))
-        if candidates:
-            active_task_key = min(candidates, key=lambda item: item[0])[1]
+        # The upstream Dreame integration decodes the live map's multime field
+        # as multiple_cleaning_time. It is the same grouping key exposed by
+        # each CleaningHistory row and is the only safe way to associate an
+        # in-progress mop-after-vacuum task with its first history stage.
+        status = getattr(device, "status", None)
+        current_map = getattr(status, "current_map", None)
+        active_multiple_cleaning_time = getattr(
+            current_map, "multiple_cleaning_time", None
+        )
+        if active_multiple_cleaning_time is not None:
+            active_task_key = (
+                active_map_id,
+                str(active_multiple_cleaning_time),
+            )
+            if active_task_key not in tasks:
+                active_task_key = None
 
     # Resolve completed logical cleanings, but leave the currently active group
     # pending until every stage has finished.
