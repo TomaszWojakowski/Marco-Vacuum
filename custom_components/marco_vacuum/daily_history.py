@@ -278,6 +278,56 @@ async def async_refresh_daily_history(
             if active_task_key not in tasks:
                 active_task_key = None
 
+        # On some Dreame firmware versions the live map does not expose
+        # multiple_cleaning_time at all. For mop-after-vacuum only, fall back
+        # to the newest history group whose complete room set exactly matches
+        # the live active_segments. Exact set equality avoids matching merely
+        # because one room happens to overlap.
+        cleangenius_mode = str(attrs.get("cleangenius_mode", "")).strip().lower()
+        if (
+            active_task_key is None
+            and cleangenius_mode in ("mop after vacuum", "mop_after_vacuum")
+        ):
+            matching_tasks = [
+                (key, task)
+                for key, task in tasks.items()
+                if key[0] == active_map_id
+                and task["selected_ids"] == active_room_ids
+                and task["last_timestamp"] is not None
+            ]
+            if matching_tasks:
+                latest_key, _latest_task = max(
+                    matching_tasks,
+                    key=lambda pair: pair[1]["last_timestamp"].timestamp(),
+                )
+                latest_map_task = max(
+                    (
+                        task["last_timestamp"].timestamp()
+                        for key, task in tasks.items()
+                        if key[0] == active_map_id
+                        and task["last_timestamp"] is not None
+                    ),
+                    default=None,
+                )
+                latest_match_timestamp = next(
+                    task["last_timestamp"].timestamp()
+                    for key, task in matching_tasks
+                    if key == latest_key
+                )
+                # Only trust the exact-room-set match when it is also the
+                # newest recorded task on this map. An older identical clean
+                # must never be mistaken for the currently running one.
+                if latest_match_timestamp == latest_map_task:
+                    active_task_key = latest_key
+                    _LOGGER.warning(
+                        "MARCO_DAILY_HISTORY_ACTIVE_FALLBACK entity=%s "
+                        "reason=live_map_key_unavailable active_task_key=%r "
+                        "active_room_ids=%r",
+                        entity_id,
+                        active_task_key,
+                        sorted(active_room_ids),
+                    )
+
     # Resolve completed logical cleanings, but leave the currently active group
     # pending until every stage has finished.
     for task_key, task in tasks.items():
@@ -375,10 +425,11 @@ async def async_refresh_daily_history(
                 "completed": task["completed"],
                 "last_timestamp": task["last_timestamp_text"],
                 "skipped_as_active": bool(active_task and task_key == active_task_key),
-                "counted_as_success": bool(
-                    task["completed"]
-                    and not task["blocked_ids"]
+                "counted_as_success_for_rooms": sorted(
+                    task["selected_ids"] - task["blocked_ids"]
+                    if task["completed"]
                     and not (active_task and task_key == active_task_key)
+                    else set()
                 ),
             }
             for task_key, task in tasks.items()
