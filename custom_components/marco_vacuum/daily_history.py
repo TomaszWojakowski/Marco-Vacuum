@@ -224,19 +224,115 @@ async def async_refresh_daily_history(
         })
         task["selected_ids"] |= selected_ids
         task["blocked_ids"] |= blocked_ids
-        task["completed"] = task["completed"] or bool(getattr(item, "completed", False))
         if isinstance(timestamp, datetime):
             previous = task["last_timestamp"]
             current_order = timestamp.timestamp()
             previous_order = previous.timestamp() if isinstance(previous, datetime) else float("-inf")
             if current_order >= previous_order:
+                # multiple_cleaning_time groups stages of one logical task.
+                # The newest history row represents the final stage outcome.
+                task["completed"] = bool(getattr(item, "completed", False))
                 task["last_timestamp"] = timestamp
                 task["last_timestamp_text"] = timestamp_text
 
-    # Resolve each logical cleaning once, after merging all its history rows.
-    # A blocked room fails the whole logical attempt; otherwise a selected room
-    # succeeds only when the task itself is reported completed.
-    for task in tasks.values():
+    # Detect a currently active task. Dreame can report the first stage
+    # (vacuuming) as completed while the second stage (mopping) is still running.
+    # The live map's multiple_cleaning_time is used below to identify that
+    # exact logical task; timestamps and room overlap are not reliable IDs.
+    attrs = vacuum_state.attributes if vacuum_state is not None else {}
+    active_task = bool(
+        attrs.get("started")
+        or attrs.get("running")
+        or attrs.get("segment_cleaning")
+        or attrs.get("zone_cleaning")
+        or attrs.get("spot_cleaning")
+        or attrs.get("cruising")
+        or str(getattr(vacuum_state, "state", "")).lower()
+        in ("cleaning", "room_cleaning", "paused")
+    )
+    active_map_id = attrs.get("selected_map_id")
+    try:
+        active_map_id = int(active_map_id) if active_map_id is not None else None
+    except (TypeError, ValueError):
+        active_map_id = None
+    active_room_ids = _int_ids(attrs.get("active_segments"))
+    active_task_key = None
+    active_task = active_task and active_map_id in map_lookup and bool(active_room_ids)
+
+    if active_task:
+        # The upstream Dreame integration decodes the live map's multime field
+        # as multiple_cleaning_time. It is the same grouping key exposed by
+        # each CleaningHistory row and is the only safe way to associate an
+        # in-progress mop-after-vacuum task with its first history stage.
+        # current_map is a property of the upstream device itself,
+        # not of device.status. Reading status.current_map always returned None.
+        current_map = getattr(getattr(device, "status", None), "current_map", None)
+        active_multiple_cleaning_time = getattr(
+            current_map, "multiple_cleaning_time", None
+        )
+        if active_multiple_cleaning_time is not None:
+            active_task_key = (
+                active_map_id,
+                str(active_multiple_cleaning_time),
+            )
+            if active_task_key not in tasks:
+                active_task_key = None
+
+        # On some Dreame firmware versions the live map does not expose
+        # multiple_cleaning_time at all. For mop-after-vacuum only, fall back
+        # to the newest history group whose complete room set exactly matches
+        # the live active_segments. Exact set equality avoids matching merely
+        # because one room happens to overlap.
+        cleangenius_mode = str(attrs.get("cleangenius_mode", "")).strip().lower()
+        if (
+            active_task_key is None
+            and cleangenius_mode in ("mop after vacuum", "mop_after_vacuum")
+        ):
+            matching_tasks = [
+                (key, task)
+                for key, task in tasks.items()
+                if key[0] == active_map_id
+                and task["selected_ids"] == active_room_ids
+                and task["last_timestamp"] is not None
+            ]
+            if matching_tasks:
+                latest_key, _latest_task = max(
+                    matching_tasks,
+                    key=lambda pair: pair[1]["last_timestamp"].timestamp(),
+                )
+                latest_map_task = max(
+                    (
+                        task["last_timestamp"].timestamp()
+                        for key, task in tasks.items()
+                        if key[0] == active_map_id
+                        and task["last_timestamp"] is not None
+                    ),
+                    default=None,
+                )
+                latest_match_timestamp = next(
+                    task["last_timestamp"].timestamp()
+                    for key, task in matching_tasks
+                    if key == latest_key
+                )
+                # Only trust the exact-room-set match when it is also the
+                # newest recorded task on this map. An older identical clean
+                # must never be mistaken for the currently running one.
+                if latest_match_timestamp == latest_map_task:
+                    active_task_key = latest_key
+                    _LOGGER.warning(
+                        "MARCO_DAILY_HISTORY_ACTIVE_FALLBACK entity=%s "
+                        "reason=live_map_key_unavailable active_task_key=%r "
+                        "active_room_ids=%r",
+                        entity_id,
+                        active_task_key,
+                        sorted(active_room_ids),
+                    )
+
+    # Resolve completed logical cleanings, but leave the currently active group
+    # pending until every stage has finished.
+    for task_key, task in tasks.items():
+        if active_task and task_key == active_task_key:
+            continue
         map_id = task["map_id"]
         attempted_ids = task["selected_ids"] | task["blocked_ids"]
         timestamp_text = task["last_timestamp_text"]
@@ -263,6 +359,58 @@ async def async_refresh_daily_history(
                 record["last_status"] = "unknown"
                 record["last_error"] = None
             record["last_attempt"] = timestamp_text
+
+    # active_segments contains every room assigned to the task, not only the
+    # room currently being cleaned. current_segment is the narrowest live
+    # indicator of the room the robot is working on.
+    if active_task:
+        active_task_data = tasks.get(active_task_key) if active_task_key else None
+        blocked_active_ids = (
+            active_task_data["blocked_ids"] if active_task_data else set()
+        )
+        now_text = dt_util.as_local(dt_util.now()).isoformat(timespec="minutes")
+
+        # A blocked room is a failed attempt even if it remains in active_segments.
+        for room_id in blocked_active_ids & active_room_ids:
+            base = room_lookup.get((active_map_id, room_id))
+            if base is None:
+                continue
+            key = (active_map_id, room_id)
+            record = summary.setdefault(key, {
+                **base,
+                "successful_cleanings": 0,
+                "last_status": None,
+                "last_attempt": None,
+                "last_error": None,
+            })
+            record["last_status"] = "error"
+            record["last_error"] = "Pomieszczenie zablokowane"
+            record["last_attempt"] = now_text
+
+        # Every non-blocked room in the active mop-after-vacuum task is
+        # still pending as a logical cleaning, even if its vacuuming stage
+        # has already finished. Keep all of them visible as in progress;
+        # this does not increment successful_cleanings.
+        pending_active_ids = (
+            active_task_data["selected_ids"] - blocked_active_ids
+            if active_task_data
+            else active_room_ids - blocked_active_ids
+        )
+        for room_id in pending_active_ids:
+            base = room_lookup.get((active_map_id, room_id))
+            if base is None:
+                continue
+            key = (active_map_id, room_id)
+            record = summary.setdefault(key, {
+                **base,
+                "successful_cleanings": 0,
+                "last_status": None,
+                "last_attempt": None,
+                "last_error": None,
+            })
+            record["last_status"] = "in_progress"
+            record["last_error"] = None
+            record["last_attempt"] = now_text
 
     # Keep map and room order consistent with the currently configured map catalog.
     result = []
@@ -388,15 +536,30 @@ async def async_setup_entry(hass: HomeAssistant, entry, runtime: dict[str, Any])
             _LOGGER.exception("Nie udało się odświeżyć dziennej historii %s", runtime["vacuum_entity"])
 
     def schedule_refresh() -> None:
+        """Refresh after a task stops, once Dreame has finalized its history."""
         old_task = runtime.get("daily_history_refresh_task")
         if old_task and not old_task.done():
             old_task.cancel()
         runtime["daily_history_refresh_task"] = hass.async_create_task(delayed_refresh())
 
+    async def delayed_active_refresh() -> None:
+        """Publish the active rooms as in progress without waiting for completion."""
+        await asyncio.sleep(2)
+        try:
+            await async_refresh_daily_history(hass, runtime)
+        except Exception:
+            _LOGGER.exception("Nie udało się odświeżyć aktywnego zadania %s", runtime["vacuum_entity"])
+
+    def schedule_active_refresh() -> None:
+        old_task = runtime.get("daily_history_active_refresh_task")
+        if old_task and not old_task.done():
+            old_task.cancel()
+        runtime["daily_history_active_refresh_task"] = hass.async_create_task(delayed_active_refresh())
+
     @callback
     def task_event(_event) -> None:
         if _event.data.get("entity_id") == runtime["vacuum_entity"]:
-            schedule_refresh()
+            schedule_active_refresh()
 
     @callback
     def vacuum_state_changed(event) -> None:
@@ -410,13 +573,27 @@ async def async_setup_entry(hass: HomeAssistant, entry, runtime: dict[str, Any])
         new_attrs = new_state.attributes
         was_active = bool(
             old_attrs.get("running") or old_attrs.get("started")
-            or old_attrs.get("segment_cleaning") or old_state.state in ("cleaning", "room_cleaning")
+            or old_attrs.get("segment_cleaning") or old_attrs.get("zone_cleaning")
+            or old_attrs.get("spot_cleaning") or old_attrs.get("cruising")
+            or old_state.state in ("cleaning", "room_cleaning", "paused")
         )
         is_active = bool(
             new_attrs.get("running") or new_attrs.get("started")
-            or new_attrs.get("segment_cleaning") or new_state.state in ("cleaning", "room_cleaning")
+            or new_attrs.get("segment_cleaning") or new_attrs.get("zone_cleaning")
+            or new_attrs.get("spot_cleaning") or new_attrs.get("cruising")
+            or new_state.state in ("cleaning", "room_cleaning", "paused")
         )
-        if was_active and not is_active:
+        active_fields = (
+            "started", "running", "paused", "segment_cleaning", "zone_cleaning",
+            "spot_cleaning", "cruising", "selected_map_id", "active_segments",
+            "current_segment", "task_status", "cleaning_mode", "cleangenius_mode",
+        )
+        active_details_changed = any(
+            old_attrs.get(field) != new_attrs.get(field) for field in active_fields
+        )
+        if is_active and (not was_active or active_details_changed):
+            schedule_active_refresh()
+        elif was_active and not is_active:
             schedule_refresh()
 
     unsub_task = hass.bus.async_listen("dreame_vacuum_task_status", task_event)
