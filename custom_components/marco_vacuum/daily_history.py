@@ -224,12 +224,14 @@ async def async_refresh_daily_history(
         })
         task["selected_ids"] |= selected_ids
         task["blocked_ids"] |= blocked_ids
-        task["completed"] = task["completed"] or bool(getattr(item, "completed", False))
         if isinstance(timestamp, datetime):
             previous = task["last_timestamp"]
             current_order = timestamp.timestamp()
             previous_order = previous.timestamp() if isinstance(previous, datetime) else float("-inf")
             if current_order >= previous_order:
+                # multiple_cleaning_time groups stages of one logical task.
+                # The newest history row represents the final stage outcome.
+                task["completed"] = bool(getattr(item, "completed", False))
                 task["last_timestamp"] = timestamp
                 task["last_timestamp_text"] = timestamp_text
 
