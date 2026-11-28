@@ -321,14 +321,18 @@ async def async_refresh_daily_history(
                 record["last_error"] = None
             record["last_attempt"] = timestamp_text
 
-    # Active segments are selected/assigned rooms, not proof of completion.
-    # Show them as in progress; rooms already reported blocked remain errors.
+    # active_segments contains every room assigned to the task, not only the
+    # room currently being cleaned. current_segment is the narrowest live
+    # indicator of the room the robot is working on.
     if active_task:
         active_task_data = tasks.get(active_task_key) if active_task_key else None
         blocked_active_ids = (
             active_task_data["blocked_ids"] if active_task_data else set()
         )
-        for room_id in active_room_ids:
+        now_text = dt_util.as_local(dt_util.now()).isoformat(timespec="minutes")
+
+        # A blocked room is a failed attempt even if it remains in active_segments.
+        for room_id in blocked_active_ids & active_room_ids:
             base = room_lookup.get((active_map_id, room_id))
             if base is None:
                 continue
@@ -340,13 +344,32 @@ async def async_refresh_daily_history(
                 "last_attempt": None,
                 "last_error": None,
             })
-            if room_id in blocked_active_ids:
-                record["last_status"] = "error"
-                record["last_error"] = "Pomieszczenie zablokowane"
-            else:
+            record["last_status"] = "error"
+            record["last_error"] = "Pomieszczenie zablokowane"
+            record["last_attempt"] = now_text
+
+        # Do not mark all selected rooms as in progress. Rooms not yet reached
+        # retain their previous daily result until current_segment moves to them.
+        current_segment = attrs.get("current_segment")
+        try:
+            current_segment = int(current_segment) if current_segment is not None else None
+        except (TypeError, ValueError):
+            current_segment = None
+
+        if current_segment in active_room_ids and current_segment not in blocked_active_ids:
+            base = room_lookup.get((active_map_id, current_segment))
+            if base is not None:
+                key = (active_map_id, current_segment)
+                record = summary.setdefault(key, {
+                    **base,
+                    "successful_cleanings": 0,
+                    "last_status": None,
+                    "last_attempt": None,
+                    "last_error": None,
+                })
                 record["last_status"] = "in_progress"
                 record["last_error"] = None
-            record["last_attempt"] = dt_util.as_local(dt_util.now()).isoformat(timespec="minutes")
+                record["last_attempt"] = now_text
 
     # Keep map and room order consistent with the currently configured map catalog.
     result = []
@@ -522,7 +545,7 @@ async def async_setup_entry(hass: HomeAssistant, entry, runtime: dict[str, Any])
         active_fields = (
             "started", "running", "paused", "segment_cleaning", "zone_cleaning",
             "spot_cleaning", "cruising", "selected_map_id", "active_segments",
-            "task_status", "cleaning_mode", "cleangenius_mode",
+            "current_segment", "task_status", "cleaning_mode", "cleangenius_mode",
         )
         active_details_changed = any(
             old_attrs.get(field) != new_attrs.get(field) for field in active_fields
