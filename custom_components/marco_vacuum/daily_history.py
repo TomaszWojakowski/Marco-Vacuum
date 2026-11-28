@@ -466,15 +466,30 @@ async def async_setup_entry(hass: HomeAssistant, entry, runtime: dict[str, Any])
             _LOGGER.exception("Nie udało się odświeżyć dziennej historii %s", runtime["vacuum_entity"])
 
     def schedule_refresh() -> None:
+        """Refresh after a task stops, once Dreame has finalized its history."""
         old_task = runtime.get("daily_history_refresh_task")
         if old_task and not old_task.done():
             old_task.cancel()
         runtime["daily_history_refresh_task"] = hass.async_create_task(delayed_refresh())
 
+    async def delayed_active_refresh() -> None:
+        """Publish the active rooms as in progress without waiting for completion."""
+        await asyncio.sleep(2)
+        try:
+            await async_refresh_daily_history(hass, runtime)
+        except Exception:
+            _LOGGER.exception("Nie udało się odświeżyć aktywnego zadania %s", runtime["vacuum_entity"])
+
+    def schedule_active_refresh() -> None:
+        old_task = runtime.get("daily_history_active_refresh_task")
+        if old_task and not old_task.done():
+            old_task.cancel()
+        runtime["daily_history_active_refresh_task"] = hass.async_create_task(delayed_active_refresh())
+
     @callback
     def task_event(_event) -> None:
         if _event.data.get("entity_id") == runtime["vacuum_entity"]:
-            schedule_refresh()
+            schedule_active_refresh()
 
     @callback
     def vacuum_state_changed(event) -> None:
@@ -488,13 +503,27 @@ async def async_setup_entry(hass: HomeAssistant, entry, runtime: dict[str, Any])
         new_attrs = new_state.attributes
         was_active = bool(
             old_attrs.get("running") or old_attrs.get("started")
-            or old_attrs.get("segment_cleaning") or old_state.state in ("cleaning", "room_cleaning")
+            or old_attrs.get("segment_cleaning") or old_attrs.get("zone_cleaning")
+            or old_attrs.get("spot_cleaning") or old_attrs.get("cruising")
+            or old_state.state in ("cleaning", "room_cleaning", "paused")
         )
         is_active = bool(
             new_attrs.get("running") or new_attrs.get("started")
-            or new_attrs.get("segment_cleaning") or new_state.state in ("cleaning", "room_cleaning")
+            or new_attrs.get("segment_cleaning") or new_attrs.get("zone_cleaning")
+            or new_attrs.get("spot_cleaning") or new_attrs.get("cruising")
+            or new_state.state in ("cleaning", "room_cleaning", "paused")
         )
-        if was_active and not is_active:
+        active_fields = (
+            "started", "running", "paused", "segment_cleaning", "zone_cleaning",
+            "spot_cleaning", "cruising", "selected_map_id", "active_segments",
+            "task_status", "cleaning_mode", "cleangenius_mode",
+        )
+        active_details_changed = any(
+            old_attrs.get(field) != new_attrs.get(field) for field in active_fields
+        )
+        if is_active and (not was_active or active_details_changed):
+            schedule_active_refresh()
+        elif was_active and not is_active:
             schedule_refresh()
 
     unsub_task = hass.bus.async_listen("dreame_vacuum_task_status", task_event)
