@@ -26,6 +26,9 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.storage import Store
 
+from .schedules import async_setup_entry as async_setup_schedules, register_services as register_schedule_services
+from .daily_history import async_setup_entry as async_setup_daily_history, register_services as register_daily_history_services
+
 from .const import (
     CONF_VACUUM,
     DOMAIN,
@@ -40,7 +43,19 @@ _LOGGER = logging.getLogger(__name__)
 _CARD_FILENAME = "marco-vacuum-card.js"
 _CARD_PATH = Path(__file__).parent / "www" / _CARD_FILENAME
 _CARD_URL_PATH = f"/{DOMAIN}/{_CARD_FILENAME}"
-_CARD_URL = f"{_CARD_URL_PATH}?v=0.1.6"
+_CARD_URL = f"{_CARD_URL_PATH}?v=0.1.8"
+_MAINTENANCE_FILENAME = "marco-vacuum-maintenance-card.js"
+_MAINTENANCE_PATH = Path(__file__).parent / "www" / _MAINTENANCE_FILENAME
+_MAINTENANCE_URL_PATH = f"/{DOMAIN}/{_MAINTENANCE_FILENAME}"
+_MAINTENANCE_URL = f"{_MAINTENANCE_URL_PATH}?v=0.2.0"
+_SCHEDULES_FILENAME = "marco-vacuum-schedules-card.js"
+_SCHEDULES_PATH = Path(__file__).parent / "www" / _SCHEDULES_FILENAME
+_SCHEDULES_URL_PATH = f"/{DOMAIN}/{_SCHEDULES_FILENAME}"
+_SCHEDULES_URL = f"{_SCHEDULES_URL_PATH}?v=0.2.7"
+_HISTORY_FILENAME = "marco-vacuum-history-card.js"
+_HISTORY_PATH = Path(__file__).parent / "www" / _HISTORY_FILENAME
+_HISTORY_URL_PATH = f"/{DOMAIN}/{_HISTORY_FILENAME}"
+_HISTORY_URL = f"{_HISTORY_URL_PATH}?v=0.1.2"
 
 
 def _map_catalog(vacuum_state) -> list[dict[str, Any]]:
@@ -181,13 +196,18 @@ async def _async_delete_group(hass: HomeAssistant, call: ServiceCall) -> None:
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """Set up domain-level services once for all configured vacuums."""
     hass.data.setdefault(DOMAIN, {})
+    register_schedule_services(hass)
+    register_daily_history_services(hass)
 
     # Serve the bundled card. In storage mode we register it as a Lovelace
     # resource, which makes HA await the module before rendering dashboard cards.
     if _CARD_PATH.is_file():
         try:
             await hass.http.async_register_static_paths([
-                StaticPathConfig(_CARD_URL_PATH, str(_CARD_PATH), cache_headers=False)
+                StaticPathConfig(_CARD_URL_PATH, str(_CARD_PATH), cache_headers=False),
+                StaticPathConfig(_MAINTENANCE_URL_PATH, str(_MAINTENANCE_PATH), cache_headers=False),
+                StaticPathConfig(_SCHEDULES_URL_PATH, str(_SCHEDULES_PATH), cache_headers=False),
+                StaticPathConfig(_HISTORY_URL_PATH, str(_HISTORY_PATH), cache_headers=False),
             ])
         except RuntimeError:
             # The path may already be registered during an integration reload.
@@ -207,6 +227,9 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
                 # YAML dashboards have a read-only resource collection.
                 # Keep the legacy fallback for that explicitly configured mode.
                 add_extra_js_url(hass, _CARD_URL)
+                add_extra_js_url(hass, _MAINTENANCE_URL)
+                add_extra_js_url(hass, _SCHEDULES_URL)
+                add_extra_js_url(hass, _HISTORY_URL)
                 _LOGGER.warning(
                     "Marco Vacuum card loaded via extra_module_url because Lovelace "
                     "is in YAML mode. Storage mode is required for deterministic "
@@ -216,25 +239,22 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
             # Ensure the storage collection has loaded before inspecting it.
             await resources.async_get_info()
-            existing = next(
-                (
-                    item
-                    for item in resources.async_items()
-                    if item.get("url", "").split("?", 1)[0] == _CARD_URL_PATH
-                ),
-                None,
-            )
-            if existing is None:
-                await resources.async_create_item(
-                    {"res_type": "module", "url": _CARD_URL}
+            for resource_url, resource_path in (
+                (_CARD_URL, _CARD_URL_PATH),
+                (_MAINTENANCE_URL, _MAINTENANCE_URL_PATH),
+                (_SCHEDULES_URL, _SCHEDULES_URL_PATH),
+                (_HISTORY_URL, _HISTORY_URL_PATH),
+            ):
+                existing = next(
+                    (item for item in resources.async_items() if item.get("url", "").split("?", 1)[0] == resource_path),
+                    None,
                 )
-                _LOGGER.info("Registered Marco Vacuum Lovelace card resource")
-            elif existing.get("url") != _CARD_URL:
-                await resources.async_update_item(
-                    existing["id"],
-                    {"res_type": "module", "url": _CARD_URL},
-                )
-                _LOGGER.info("Updated Marco Vacuum Lovelace card resource")
+                if existing is None:
+                    await resources.async_create_item({"res_type": "module", "url": resource_url})
+                    _LOGGER.info("Registered Marco Vacuum Lovelace resource: %s", resource_path)
+                elif existing.get("url") != resource_url:
+                    await resources.async_update_item(existing["id"], {"res_type": "module", "url": resource_url})
+                    _LOGGER.info("Updated Marco Vacuum Lovelace resource: %s", resource_path)
             return True
 
         async def _async_wait_for_lovelace(_event=None) -> None:
@@ -299,6 +319,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     store = Store(hass, STORAGE_VERSION, f"{STORAGE_KEY}_{entry.entry_id}")
     stored = await store.async_load()
     groups = stored.get("groups", []) if isinstance(stored, dict) else []
+    # Drop the retired maintenance history from persistent storage.
+    if isinstance(stored, dict) and "maintenance_history" in stored:
+        await store.async_save({"groups": groups if isinstance(groups, list) else []})
 
     runtime = {
         "vacuum_entity": vacuum_entity,
@@ -308,6 +331,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     }
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = runtime
 
+    await async_setup_schedules(hass, entry, runtime)
+    await async_setup_daily_history(hass, entry, runtime)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     @callback
